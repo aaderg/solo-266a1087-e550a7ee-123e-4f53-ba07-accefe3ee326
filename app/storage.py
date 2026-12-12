@@ -510,6 +510,23 @@ class LayerStore:
         base_shp = ldir / "base" / "current.shp"
         base_dbf = ldir / "base" / "current.dbf"
 
+        # Every code touched by this batch must fit its DBF C field byte width
+        # and read back identically once written.  A failure here aborts the
+        # whole batch before any state change, so the order number is never
+        # consumed and remains reusable.
+        code_field_obj = field_map[code_field]
+        for code, ch in changes.items():
+            try:
+                sf.check_code_roundtrip(code, code_field_obj, encoding)
+            except sf.GeometryError as exc:
+                raise ApiError(
+                    400, "BATCH_INVALID",
+                    f"地块编码校验失败，整批拒收：{exc}",
+                    [{"op_index": ch["op_index"], "code": code,
+                      "field": code_field, "max_bytes": code_field_obj.length,
+                      "reason": "PARCEL_CODE_NOT_ROUNDTRIPPABLE"}],
+                ) from exc
+
         for code, ch in changes.items():
             parcel_row = conn.execute(
                 "SELECT deleted,geom,attrs,created_seq FROM parcels WHERE code=?", (code,)
@@ -625,7 +642,17 @@ class LayerStore:
         else:
             text = str(value)
         if fobj.ftype == "C":
-            raw = text.encode(encoding, errors="replace")
+            # Strict encode: no errors="replace" -- a value that cannot be
+            # represented in the layer encoding rejects the batch instead of
+            # being silently mangled in the exported DBF.
+            try:
+                raw = text.encode(encoding)
+            except UnicodeEncodeError as exc:
+                raise ApiError(
+                    400, "INVALID_ATTRIBUTE_VALUE",
+                    f"字符字段 {key!r} 的值含 {encoding} 无法表示的字符（位置 {exc.start}），整批拒收",
+                    [{"op_index": op_index, "field": key, "reason": "UNENCODABLE_VALUE"}],
+                ) from exc
             if len(raw) > fobj.length:
                 raise ApiError(
                     400, "ATTRIBUTE_VALUE_TOO_LONG",
@@ -633,6 +660,19 @@ class LayerStore:
                     [{"op_index": op_index, "field": key, "max_bytes": fobj.length,
                       "actual_bytes": len(raw)}],
                 )
+            try:
+                if text != raw.ljust(fobj.length, b" ").rstrip(b" ").decode(encoding):
+                    raise ApiError(
+                        400, "INVALID_ATTRIBUTE_VALUE",
+                        f"字符字段 {key!r} 的值 {text!r} 写入 DBF 后无法原样读回，整批拒收",
+                        [{"op_index": op_index, "field": key, "reason": "VALUE_NOT_ROUNDTRIPPABLE"}],
+                    )
+            except UnicodeDecodeError as exc:
+                raise ApiError(
+                    400, "INVALID_ATTRIBUTE_VALUE",
+                    f"字符字段 {key!r} 的值写入 DBF 后无法按 {encoding} 读回：{exc.reason}",
+                    [{"op_index": op_index, "field": key, "reason": "VALUE_NOT_ROUNDTRIPPABLE"}],
+                ) from exc
             return text
         # N field
         try:
@@ -729,6 +769,34 @@ class LayerStore:
         conn = self.connect(layer_id, snapshot=True)
         conn.execute("BEGIN")  # pin a WAL read snapshot for the whole download
         return conn
+
+    def audit_export_codes(self, conn: sqlite3.Connection, meta: dict[str, Any]) -> None:
+        """Verify every emitted parcel key can be written and read back.
+
+        Runs on the download's pinned read snapshot *before* any HTTP headers
+        are sent and materialises one parcel at a time, so memory stays flat.
+        A legacy/bad code (NUL, residual multibyte byte, over-width) makes the
+        download fail with 409 naming the offending codes instead of producing
+        a zip that cannot be re-imported or dying mid-stream after 200.
+        """
+        encoding = meta["encoding"]
+        code_field = meta["code_field"]
+        code_field_obj = next(f for f in meta["fields"] if f.name == code_field)
+        bad: list[dict[str, Any]] = []
+        for item in self._emitted_items(conn, meta):
+            code = item["code"]
+            try:
+                sf.check_code_roundtrip(code, code_field_obj, encoding)
+            except sf.GeometryError as exc:
+                bad.append({"code": code, "reason": str(exc)})
+        if bad:
+            raise ApiError(
+                409,
+                "EXPORT_REJECTED_BAD_CODE",
+                "当前版本存在无法无损写入 DBF 的地块编码，下载已拒绝；"
+                "请按编码删除问题地块并换码补录后再下载",
+                bad,
+            )
 
     def _emitted_items(
         self, conn: sqlite3.Connection, meta: dict[str, Any]
@@ -840,11 +908,27 @@ class LayerStore:
                     pass
             raise
 
-    def stream_zip(self, layer_id: str, conn: sqlite3.Connection, zw: "StreamingZip") -> int:
-        """Write the version-pinned trio zip members into ``zw``. Returns version."""
+    def stream_zip(
+        self, layer_id: str, conn: sqlite3.Connection, zw: "StreamingZip",
+        pre_planned: dict[str, Any] | None = None,
+    ) -> int:
+        """Write the version-pinned trio zip members into ``zw``. Returns version.
+
+        ``pre_planned`` is the result of an earlier no-spool planning pass used
+        by the HTTP layer to decide on 200 vs 409 before sending headers; the
+        SHX spool is still (re)built here because it is stream-local state.
+        Both passes stream one parcel at a time.
+        """
         meta = self._load_meta(conn)
         version = int(meta["version"])
+        # Reject non-roundtrippable parcel keys before emitting a single byte,
+        # so the HTTP layer can still answer 409 (no half-sent 200 stream).
+        self.audit_export_codes(conn, meta)
         plan = self.plan_export(conn, meta, spool_shx=True)
+        if pre_planned is not None:
+            # Sanity: the snapshot is pinned, so counts must be identical.
+            if pre_planned["count"] != plan["count"]:  # pragma: no cover
+                raise ApiError(500, "EXPORT_RACE", "下载快照在规划阶段发生变化")
         shx_tmp = plan["shx_tmp"]
         try:
             stem = meta["export_stem"]

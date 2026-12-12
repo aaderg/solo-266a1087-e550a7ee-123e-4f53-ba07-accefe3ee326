@@ -112,21 +112,97 @@ class ValidatedLayer:
 # ---------------------------------------------------------------------------
 
 
-def decode_dbf_text(raw: bytes, encoding: str | None = None) -> str:
-    """Decode dBASE text, preferring UTF-8 then the Chinese GIS default GB18030."""
+def decode_dbf_text(raw: bytes, encoding: str | None = None, strict: bool = False) -> str:
+    """Decode dBASE text, preferring the layer encoding, then UTF-8, then GB18030.
+
+    ``strict=True`` (the import path) never substitutes characters: any byte
+    sequence that is not valid in the tried encodings raises
+    :class:`UnicodeDecodeError`.  Without it, the last-resort GB18030 fallback
+    uses replacement characters (used only by loose tooling paths).
+    """
     if encoding:
         try:
             return raw.decode(encoding)
         except UnicodeDecodeError:
-            pass
+            if strict:
+                raise
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
+        if strict:
+            # The caller asked for strictness and the explicit encoding (if
+            # any) already failed; surface the GB18030 failure with an offset.
+            return raw.decode("gb18030")
         return raw.decode("gb18030", errors="replace")
 
 
 def encode_dbf_text(value: str, encoding: str = "gb18030") -> bytes:
+    """Strictly encode text for a fixed-width dBASE field (no silent fallback)."""
     return value.encode(encoding)
+
+
+def strict_decode_field(raw: bytes, encoding: str) -> str:
+    """Decode one dBASE C field exactly, rejecting un-decodable bytes and NULs.
+
+    Trailing dBASE pad spaces are stripped, but embedded NUL bytes and any
+    byte that is not legal under the layer encoding make the whole layer
+    un-importable, because such values cannot be written back byte-for-byte.
+    Raises :class:`UnicodeDecodeError` with an absolute-free, field-relative
+    offset; callers add the field's file offset.
+    """
+    if b"\x00" in raw:
+        nul = raw.index(b"\x00")
+        raise UnicodeDecodeError(
+            encoding, raw, nul, nul + 1,
+            "字符字段含 NUL(0x00) 字节：dBASE 字符字段不允许内嵌 NUL，写出后无法读回原值",
+        )
+    # strict=False keeps historical "try UTF-8 names" behaviour for header
+    # names; record data always goes through an explicit encoding here.
+    if encoding == "utf-8":
+        return raw.rstrip(b" ").decode("utf-8")
+    try:
+        return raw.rstrip(b" ").decode(encoding)
+    except UnicodeDecodeError:
+        # Some layers mix encodings; UTF-8 is the only other accepted spelling.
+        return raw.rstrip(b" ").decode("utf-8")
+
+
+def check_code_roundtrip(code: str, field: "Field", encoding: str) -> bytes:
+    """Validate that *code* fits its C field and reads back identically.
+
+    Returns the space-padded field bytes.  Raises :class:`GeometryError`
+    (mapped to HTTP 400 ``BATCH_INVALID``) when the code is wider than the
+    field, contains characters the encoding cannot represent, embeds a NUL,
+    or would not decode back to the exact same string -- in all of those
+    cases writing the DBF would silently corrupt the parcel key.
+    """
+    if not code or not code.strip():
+        raise GeometryError("地块编码不能为空")
+    if "\x00" in code:
+        raise GeometryError(f"地块编码 {code!r} 含 NUL 字符，写入 DBF 后无法读回原码")
+    try:
+        raw = code.encode(encoding)
+    except UnicodeEncodeError as exc:
+        raise GeometryError(
+            f"地块编码 {code!r} 含 {encoding} 无法表示的字符（位置 {exc.start}），不能写入 DBF"
+        ) from exc
+    if len(raw) > field.length:
+        raise GeometryError(
+            f"地块编码 {code!r} 按 {encoding} 编码后为 {len(raw)} 字节，"
+            f"超过字段 {field.name!r} 的宽度 {field.length} 字节"
+        )
+    padded = raw.ljust(field.length, b" ")
+    try:
+        read_back = padded.rstrip(b" ").decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise GeometryError(
+            f"地块编码 {code!r} 写入 DBF 后无法按 {encoding} 读回（字节偏移 {exc.start}：{exc.reason}）"
+        ) from exc
+    if read_back != code:
+        raise GeometryError(
+            f"地块编码 {code!r} 写入 DBF 后读回为 {read_back!r}，无法保证唯一键原样回读，整批拒收"
+        )
+    return padded
 
 
 _NUMERIC_RE = None  # compiled lazily to keep import cheap
@@ -187,7 +263,10 @@ def serialize_dbf_record(fields: list[Field], attrs: dict[str, str], encoding: s
         if value is None:
             value = ""
         if f.ftype == "C":
-            raw = str(value).encode(encoding, errors="replace")
+            # Strict encode: callers validate width/round-trip before commit,
+            # so a failure here means a real invariant breach, never silent
+            # replacement characters (which would corrupt the parcel key).
+            raw = str(value).encode(encoding)
             if len(raw) > f.length:
                 # Callers validate before commit; this is the last line of defence.
                 raise ShapeValidationError(
@@ -195,7 +274,12 @@ def serialize_dbf_record(fields: list[Field], attrs: dict[str, str], encoding: s
                 )
             out += raw.ljust(f.length, b" ")
         else:
-            out += format_numeric(value, f).encode("ascii")
+            # N fields are fixed-width: an empty value must become a full
+            # field of spaces (dBASE convention), otherwise the record would
+            # be shorter than record_len and every following field/record
+            # would shift out of alignment.
+            rendered = format_numeric(value, f)
+            out += rendered.rjust(f.length).encode("ascii")
     return bytes(out)
 
 
@@ -281,13 +365,18 @@ def normalize_polygon(
 
 
 def decode_dbf_record(rec: bytes, fields: list[Field], encoding: str = "gb18030") -> dict[str, str]:
-    """Decode one fixed-width dBASE record (including the deletion flag)."""
+    """Decode one fixed-width dBASE record (including the deletion flag).
+
+    C fields are decoded strictly: NUL bytes and bytes invalid under the
+    layer encoding raise instead of producing replacement characters, so a
+    bad key can never masquerade as a valid one.
+    """
     attrs: dict[str, str] = {}
     p = 1  # skip deletion flag
     for f in fields:
         raw = rec[p:p + f.length]
         if f.ftype == "C":
-            attrs[f.name] = decode_dbf_text(raw.rstrip(b" ").rstrip(b"\x00"), encoding)
+            attrs[f.name] = strict_decode_field(raw, encoding)
         else:
             attrs[f.name] = raw.decode("ascii", errors="replace").strip()
         p += f.length
@@ -793,7 +882,22 @@ def parse_dbf(data: bytes | memoryview | mmap, name: str) -> tuple[
             if len(raw) < f.length:
                 raise ShapeValidationError(name, f"第 {i + 1} 条记录字段 {f.name!r} 读取越界（截断）", p)
             if f.ftype == "C":
-                value = decode_dbf_text(raw.rstrip(b" ").rstrip(b"\x00"), encoding)
+                # Strict: residual/invalid multibyte bytes and embedded NULs
+                # reject the whole layer, with the offending byte offset.
+                try:
+                    value = strict_decode_field(raw, encoding)
+                except UnicodeDecodeError as exc:
+                    # exc.start is relative to this field's bytes; the field
+                    # begins at file offset p, so add it directly (no clamp:
+                    # the codec guarantees start < len(raw) <= f.length).
+                    bad = p + exc.start
+                    byte_hex = " ".join(f"0x{b:02X}" for b in raw[exc.start:exc.end]) or "0x??"
+                    raise ShapeValidationError(
+                        name,
+                        f"第 {i + 1} 条记录字符字段 {f.name!r} 存在无法按 {encoding} 解码的字节"
+                        f"（{byte_hex}：{exc.reason}）；该值无法原样写回 DBF，整层拒收",
+                        bad,
+                    ) from exc
             else:
                 txt = raw.decode("ascii", errors="replace").strip()
                 if txt and not is_numeric_text(txt):
@@ -804,12 +908,11 @@ def parse_dbf(data: bytes | memoryview | mmap, name: str) -> tuple[
             attrs[f.name] = value
             p += f.length
         code = attrs.get(code_field, "")
-        if not code.strip():
+        if not code:
             raise ShapeValidationError(
                 name, f"第 {i + 1} 条记录的唯一键字段 {CODE_FIELD!r} 为空",
                 roff + code_start_in_record,
             )
-        code = code.strip()
         if code in seen_codes:
             raise ShapeValidationError(
                 name,

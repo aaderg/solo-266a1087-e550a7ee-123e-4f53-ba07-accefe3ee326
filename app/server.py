@@ -406,8 +406,13 @@ class Handler(BaseHTTPRequestHandler):
         conn = store.open_snapshot(lid)
         headers_sent = False
         try:
-            row = conn.execute("SELECT value FROM meta WHERE key='version'").fetchone()
-            version = int(row["value"])
+            # Pin the version and run every pre-stream check (bad parcel
+            # codes, empty layer) *before* sending headers, so a problem
+            # answers 409/400 normally instead of dying after a 200.
+            meta = store._load_meta(conn)
+            version = int(meta["version"])
+            store.audit_export_codes(conn, meta)
+            plan = store.plan_export(conn, meta, spool_shx=False)
             self.send_response(200)
             self.send_header("Content-Type", "application/zip")
             self.send_header(
@@ -422,7 +427,10 @@ class Handler(BaseHTTPRequestHandler):
             headers_sent = True
             sink = ChunkedSink(self.wfile)
             zw = StreamingZip(sink)
-            store.stream_zip(lid, conn, zw)
+            # Reuses the pinned snapshot; the audit above already guaranteed
+            # every code/attribute is representable, so this cannot fail on
+            # encoding after headers have gone out.
+            store.stream_zip(lid, conn, zw, pre_planned=plan)
             zw.finish()
             sink.finish()
             self.close_connection = True  # one streamed response per connection

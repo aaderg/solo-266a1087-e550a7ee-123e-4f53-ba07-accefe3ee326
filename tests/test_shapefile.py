@@ -107,5 +107,85 @@ class StreamingZipTests(unittest.TestCase):
         self.assertEqual(zf.namelist(), ["a.shp", "a.dbf"])
 
 
+class ParcelCodeEncodingTests(unittest.TestCase):
+    """Regression tests for the parcel-code read/write fixes."""
+
+    CODE_FIELD_OBJ = sf.Field("地块编码", "C", 12)
+
+    def test_residual_gb18030_byte_rejected_with_offset(self):
+        # 11 ASCII bytes followed by a dangling lead byte 0x81 in a C(12) field.
+        raw = b"DK20260001X" + b"\x81"
+        with self.assertRaises(UnicodeDecodeError) as cm:
+            sf.strict_decode_field(raw, "gb18030")
+        self.assertEqual(cm.exception.start, 11)
+        # NUL bytes are rejected even though strict gb18030 would accept them.
+        with self.assertRaises(UnicodeDecodeError) as cm:
+            sf.strict_decode_field(b"DK20260001\x00 ", "gb18030")
+        self.assertEqual(cm.exception.start, 10)
+
+    def test_code_may_fill_field_exactly(self):
+        padded = sf.check_code_roundtrip("DK20260001AB", self.CODE_FIELD_OBJ, "gb18030")
+        self.assertEqual(len(padded), 12)
+        self.assertEqual(padded.rstrip(b" ").decode("gb18030"), "DK20260001AB")
+
+    def test_over_width_code_rejected(self):
+        with self.assertRaises(sf.GeometryError):
+            sf.check_code_roundtrip("DK20260001ABC", self.CODE_FIELD_OBJ, "gb18030")  # 13 bytes
+        with self.assertRaises(sf.GeometryError):
+            sf.check_code_roundtrip("地块地块地块地", self.CODE_FIELD_OBJ, "gb18030")  # 14 bytes
+
+    def test_nul_code_rejected(self):
+        with self.assertRaises(sf.GeometryError):
+            sf.check_code_roundtrip("DK20260001\x00", self.CODE_FIELD_OBJ, "gb18030")
+
+    def test_multibyte_code_roundtrip(self):
+        padded = sf.check_code_roundtrip("地块001", self.CODE_FIELD_OBJ, "gb18030")
+        self.assertEqual(padded.rstrip(b" ").decode("gb18030"), "地块001")
+
+    def test_empty_numeric_field_keeps_fixed_width(self):
+        # Regression: an empty N field used to emit zero bytes, shrinking the
+        # record and shifting every later field/record out of alignment.
+        fields = [sf.Field("地块编码", "C", 12), sf.Field("面积", "N", 12, 2)]
+        rec = sf.serialize_dbf_record(fields, {"地块编码": "DK1", "面积": ""}, "gb18030")
+        self.assertEqual(len(rec), 1 + 12 + 12)
+        rec2 = sf.serialize_dbf_record(
+            fields, {"地块编码": "DK2", "面积": "1234.56"}, "gb18030"
+        )
+        self.assertEqual(len(rec2), 1 + 12 + 12)
+
+    def test_serializer_does_not_silently_replace(self):
+        # A value wider than its C field must raise instead of silently
+        # truncating or emitting replacement bytes that corrupt the key.
+        fields = [sf.Field("地块编码", "C", 4)]
+        with self.assertRaises(sf.ShapeValidationError):
+            sf.serialize_dbf_record(fields, {"地块编码": "地块编码长"}, "gb18030")
+        # An in-width multibyte value serializes and reads back exactly.
+        rec = sf.serialize_dbf_record(
+            [sf.Field("地块编码", "C", 12)], {"地块编码": "地块001"}, "gb18030"
+        )
+        self.assertEqual(rec[1:].rstrip(b" ").decode("gb18030"), "地块001")
+
+    def test_dbf_with_residual_byte_is_rejected_at_file_offset(self):
+        import tempfile
+        d = ROOT / "samples" / "good"
+        shp = (d / "parcels.shp").read_bytes()
+        shx = (d / "parcels.shx").read_bytes()
+        dbf = bytearray((d / "parcels.dbf").read_bytes())
+        hlen = struct.unpack_from("<H", dbf, 8)[0]
+        bad_offset = hlen + 1 + 11  # first record, code field, last byte
+        dbf[hlen + 1 + 11] = 0x81
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            (td / "p.shp").write_bytes(shp)
+            (td / "p.shx").write_bytes(shx)
+            (td / "p.dbf").write_bytes(bytes(dbf))
+            with self.assertRaises(sf.ShapeValidationError) as cm:
+                sf.validate_trio(td / "p.shp", td / "p.shx", td / "p.dbf")
+        err = cm.exception
+        self.assertTrue(err.file.endswith(".dbf"))
+        self.assertEqual(err.offset, bad_offset)
+        self.assertIn("0x81", err.reason)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
