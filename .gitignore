@@ -1,0 +1,14 @@
+# Runtime data (imported trio baselines + SQLite stores)
+/data/
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+# Logs / temp
+*.log
+/tmp/
+# OS
+.DS_Store

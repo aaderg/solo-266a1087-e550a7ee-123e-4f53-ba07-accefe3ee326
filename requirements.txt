@@ -1,0 +1,3 @@
+# The parcel layer API is implemented with the Python 3.11+ standard library
+# only (http.server, sqlite3, zipfile, struct, mmap, ...).  No third-party
+# packages are required; the Docker image installs nothing.

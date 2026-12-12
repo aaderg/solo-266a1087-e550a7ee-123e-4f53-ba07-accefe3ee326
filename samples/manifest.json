@@ -1,0 +1,118 @@
+{
+  "code_field": "地块编码",
+  "good": "samples/good",
+  "bad_cases": [
+    {
+      "dir": "samples/bad/01-shp-length-mismatch",
+      "expect_file_ext": "shp",
+      "reason_contains": [
+        "长度"
+      ]
+    },
+    {
+      "dir": "samples/bad/02-shp-bad-magic",
+      "expect_file_ext": "shp",
+      "reason_contains": [
+        "魔数"
+      ]
+    },
+    {
+      "dir": "samples/bad/03-shp-wrong-type",
+      "expect_file_ext": "shp",
+      "reason_contains": [
+        "类型"
+      ]
+    },
+    {
+      "dir": "samples/bad/04-shp-bad-bbox",
+      "expect_file_ext": "shp",
+      "reason_contains": [
+        "包围盒"
+      ]
+    },
+    {
+      "dir": "samples/bad/05-shp-bad-record-number",
+      "expect_file_ext": "shp",
+      "reason_contains": [
+        "记录号"
+      ]
+    },
+    {
+      "dir": "samples/bad/06-shp-truncated",
+      "expect_file_ext": "shp",
+      "reason_contains": [
+        "截断"
+      ]
+    },
+    {
+      "dir": "samples/bad/07-ring-unclosed",
+      "expect_file_ext": "shp",
+      "reason_contains": [
+        "未闭合"
+      ]
+    },
+    {
+      "dir": "samples/bad/08-shx-bad-offset",
+      "expect_file_ext": "shx",
+      "reason_contains": [
+        "偏移"
+      ]
+    },
+    {
+      "dir": "samples/bad/09-shx-length-mismatch",
+      "expect_file_ext": "shx",
+      "reason_contains": [
+        "长度"
+      ]
+    },
+    {
+      "dir": "samples/bad/10-shx-count-extra",
+      "expect_file_ext": "shx",
+      "reason_contains": [
+        "条数"
+      ]
+    },
+    {
+      "dir": "samples/bad/11-dbf-count-mismatch",
+      "expect_file_ext": "dbf",
+      "reason_contains": [
+        "条数"
+      ]
+    },
+    {
+      "dir": "samples/bad/12-duplicate-code",
+      "expect_file_ext": "dbf",
+      "reason_contains": [
+        "重复"
+      ]
+    },
+    {
+      "dir": "samples/bad/13-dbf-bad-field-type",
+      "expect_file_ext": "dbf",
+      "reason_contains": [
+        "类型"
+      ]
+    },
+    {
+      "dir": "samples/bad/14-missing-code-field",
+      "expect_file_ext": "dbf",
+      "reason_contains": [
+        "地块编码"
+      ]
+    },
+    {
+      "dir": "samples/bad/15-mixed-new-old",
+      "expect_file_ext": "dbf",
+      "reason_contains": [
+        "条数"
+      ]
+    },
+    {
+      "dir": "samples/bad/16-dbf-truncated",
+      "expect_file_ext": "dbf",
+      "reason_contains": [
+        "截断"
+      ]
+    }
+  ]
+}
